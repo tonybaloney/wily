@@ -1096,29 +1096,67 @@ impl WilyIndex {
         Ok(false) // Don't suppress exceptions
     }
 
-    /// Get all rows matching a path (file path or path prefix).
-    /// Returns rows where the path equals or starts with the given path.
-    /// Rows are sorted by revision_date descending (newest first).
-    fn __getitem__(&self, py: Python<'_>, path: String) -> PyResult<Py<PyList>> {
-        let state = self.state.lock().map_err(|e| {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Lock poisoned: {}", e))
-        })?;
-        // TODO: Decide if we want to filter by path_type as well
-        let mut matching_rows: Vec<_> = state
-            .all_rows()
-            .filter(|row| row.path == path)
-            .cloned()
-            .collect();
+/// Get all rows matching a path (file path or path prefix).
+/// Returns rows where the path equals or starts with the given path.
+/// Rows are sorted by revision_date descending (newest first).
+fn __getitem__(&self, py: Python<'_>, path: String) -> PyResult<Py<PyList>> {
+    let state = self.state.lock().map_err(|e| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
+            format!("Lock poisoned: {}", e),
+        )
+    })?;
 
-        // Sort by revision_date ascending (newest last)
-        matching_rows.sort_by_key(|a| a.revision_date);
+    // Prefer an exact path match.
+    let exact_rows: Vec<_> = state
+        .all_rows()
+        .filter(|row| row.path == path)
+        .cloned()
+        .collect();
 
-        // TODO: There is a more pragmatic way to do this, using PyList::new(py, enumerables)
-        let list = PyList::empty(py);
-        for row in matching_rows {
-            list.append(row.to_py_dict(py)?)?;
+    let mut matching_rows = if !exact_rows.is_empty() {
+        exact_rows
+    } else {
+        // Resolve a bare filename or partial path.
+        let suffix = format!("/{}", path);
+        let mut candidates: Vec<String> = Vec::new();
+
+        for row in state.all_rows().filter(|row| {
+            row.path_type == "file" && row.path.ends_with(&suffix)
+        }) {
+            if !candidates.contains(&row.path) {
+                candidates.push(row.path.clone());
+            }
         }
-        Ok(list.into())
+
+        if candidates.len() > 1 {
+            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                format!(
+                    "Path '{}' is ambiguous. Matches: {}",
+                    path,
+                    candidates.join(", ")
+                ),
+            ));
+        }
+
+        let resolved_path = candidates.first().unwrap_or(&path);
+
+        state
+            .all_rows()
+            .filter(|row| row.path == *resolved_path)
+            .cloned()
+            .collect()
+    };
+
+    // Sort by revision_date ascending (newest last).
+    matching_rows.sort_by_key(|row| row.revision_date);
+
+    let list = PyList::empty(py);
+    for row in matching_rows {
+        list.append(row.to_py_dict(py)?)?;
+    }
+
+    Ok(list.into())
+
     }
 
     /// Iterate over all rows in the index.
